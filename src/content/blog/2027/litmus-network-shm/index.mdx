@@ -1,0 +1,223 @@
+---
+title: 'litmus server与litmus engine之间的通信'
+description: '记录我的个人项目litmus中高性能数据传输设计'
+date: 2027-01-01
+tags: ['litmus', 'UDS', 'shared memory', 'linux']
+authors: ['potato-yao']
+draft: false
+---
+
+注：项目源码可见`https://github.com/litmusd`
+
+# litmus server与litmus engine之间的通信
+
+litmus server是一个很薄的服务端，其主要工作是高效地将消息发给engine，高效地将engine发送的指令作用到对应的bot。需要传递的信息主要包括两方面，一是各种指令、实体的信息、bot信息和服务自己的metadata，比如操作bot如何移动、bot的状态、通信的鉴权和协议规则；二是地图数据。
+
+## 常规信息传递
+
+为了避免serialize和deserialize JSON的开销，我选择直接传递binary frame，使用protobuf。目前版本是用流式UDS实现通信的，后续为了分布式设计，会加入gPRC或TCP。
+
+目前存在的通信内容有：
+
+engine to server:
+
+| Opcode | 消息类型 | 通信方式 | Protobuf 内容 | 用途 |
+| --- | --- | --- | --- | --- |
+| `0x0001` | `AUTH_REQ` | RPC（响应 `AUTH_OK`） | `AuthRequest`：`protocol_version`、`token`、`supports_lz4`、`client_name`、`supports_shm` | 鉴权并协商是否启用 SHM |
+| `0x0005` | `TICK_CONTROL_REQ` | RPC（响应 `TICK_CONTROL_RESP`） | `TickControlRequest`：`mode`（`REALTIME`/`FROZEN`/`STEP`）、`step_ticks` | 控制服务器 tick 暂停/步进/恢复 |
+| `0x0010` | `BOT_SPAWN` | RPC | `BotSpawnRequest`：名称、维度、坐标、朝向、游戏模式、是否飞行 | 生成 Carpet fake player |
+| `0x0011` | `BOT_DESPAWN` | RPC | `BotDespawnRequest`：`bot_id`、`reason` | 移除 bot |
+| `0x0012` | `BOT_LIST` | RPC | `BotListRequest`（空） | 查询当前所有 bot 摘要 |
+| `0x0013` | `SET_OBS_PROFILE` | RPC | `ObservationProfile`：`bot_id`、`tick_stride`、`chunk_radius`、`entity_radius`、`include_light`、`include_inventory`、`include_raycast`、`semantic_mask_only` | 设置某个 bot 的观测订阅参数 |
+| `0x0020` | `BOT_ACTION_FRAME` | Fire-and-forget | `BotActionFrame`：移动（`forward`/`strafe`/`sneak`/`sprint`/`jump`）、视角（`yaw`/`pitch`/相对）、左右键模式（`attack_mode`/`use_mode`）、离散动作列表（切快捷栏、丢物品、换手、上下坐骑、点容器、关容器、聊天、执行命令、重生、停止所有动作） | 下发 bot 本 tick 的操作指令 |
+
+server to engine:
+
+| Opcode | 消息类型 | 方式 | Protobuf 内容 | 用途 |
+| --- | --- | --- | --- | --- |
+| `0x0002` | `AUTH_OK` | 响应 | `AuthResponse`：服务端/MC 版本、目标 TPS、维度列表、`palette_hash`、`ShmArenaInfo`（SHM 文件路径、大小、偏移、槽位数、stride） | 鉴权成功，告知 SHM 入口与维度 ID 映射 |
+| `0x0003` | `ERROR` | 响应 | `ErrorPayload`：`code`、`message` | 协议/鉴权/业务错误 |
+| `0x0004` | `SERVER_SHUTDOWN` | Push | `ServerShutdown`：`reason` | 通知服务器即将关闭 |
+| `0x0006` | `TICK_CONTROL_RESP` | 响应 | `TickControlResponse`：`frozen`、`remaining_steps`、`current_tick` | 返回 tick 控制结果 |
+| `0x0010`~`0x0013` | 同名响应 | 响应 | `BotSpawnResponse` / `BotDespawnResponse` / `BotListResponse` / `SetObservationProfileResponse` | 对应生命周期/订阅 RPC 的结果 |
+
+## 地图信息共享
+
+注：源码见`litmus-server`的`ShmSectionRing.java`和`litmus-engine`的`shm.rs`。
+
+我们需要将所有bot临近的（实际是以bot玩家为中心的一定半径内的全部已加载chunk）chunk内的所有地图信息，包括每个方块的坐标、方块自身属性、每个方块的光照情况等返回给engine，这是极大的信息量。我们可以通过另开一条UDS，以binary frame来传递地图信息，UDS的throughput理论上能满足我们的需求。但是接收方需要进行额外的方块映射等计算，另外还需要考虑信息的版本号之类的问题。此外，按照这样的设计，server端本就需要复制一遍加载的section的方块信息，传递给engine后engine还需要再开辟内存复制一遍。或许以后进行分布式改造时这时不得不选择的方案，但是现在我们可以认为server和engine都跑在一台linux里。因此我选择了直接使用shared memory（SHM）进行地图信息的传递，目的是实现engine端零拷贝。
+
+那么这块SHM的memory layout怎么设计？engine获取地图信息，是为了给bot生成视觉和世界交互。在实际游戏中，我们需要处理的世界往往只是以自己为圆心，向上向下各延伸一定距离的一个圆柱体。因此我们不必要每次都加载、计算一整个chunk，而是仅仅处理一些section（section尺寸为$16\times 16\times 16$，一个chunk按照垂直方向分为若干个section）即可。因此SHM储存的基本单位也应该是section。
+
+### 初版ring buffer
+
+考虑到section会有极高的更新频率，我认为这是一个重写入的需求，因此初版memory layout的设计主要借鉴了LSM tree的思想，设计成了一个环形、append-only的数据结构。简单来说，它有若干个slot，每个加载的section占据一个slot。无论是加载新的section，还是已加载的section更新时，它都直接写入新的slot。写入位置由
+
+```java
+int slot = (int) (writeSeq & slotMask);
+```
+
+得到。当全部slot都写过后，它会从头开始，覆盖掉原有的数据。这里就存在一个问题：如何保证engine用于计算的数据不是被覆盖的。这里有两种方法，一是使用seqno之类的标记，engine存入seqno和section coordinate，在计算时和现在slot内的seqno比对，如果不一致就重新获取section信息。或者engine侧将数据拷贝到自己的heap里。这里为了简化实现，选择了后者（虽然这样就做不到零拷贝了，但是当时想法是换成前者并不复杂，先验证可行性再说）。
+
+另外，上面所说的都是section内部block的信息，section和slot本身也有一些metadata需要储存，如这个section的坐标$(dim_id, chunk_x, section_y, chunk_z)$、slot是否在写等。显然的，这些信息比section内数据要查询地更频繁。因此为了提升cache locality，我将slot metadata和slot data分成两个slot进行存储。
+
+slot meta:
+
+```text
++0   gen             u64  (AtomicU64, seqlock: 0=空闲, 奇数=写入/已卸载, 偶数>0=存活)
++8   dim_id          u32
++12  chunk_x         i32
++16  section_y       i32
++20  chunk_z         i32
++24  flags           u32  (bit0=EMPTY, bit1=HAS_LIGHT, bit2=UNMAPPED)
++28  non_empty_count u16
++30..64 reserved     34 B (补齐到 64B cache line)
+```
+
+slot data:
+
+```
+[0 .. 4096)      semantic masks   ([u8; 4096])
+[4096 .. 12288)  block state IDs  ([u16; 4096] LE)
+[12288 .. 14336) sky light        ([u8; 2048] 4-bit nibbles)
+[14336 .. 16384) block light      ([u8; 2048] 4-bit nibbles)
+```
+
+加上一些SHM本身的metadata，最终SHM的memory layout是：
+
+```
+0                                                      totalBytes
+├─────────────┬──────────────────────┬──────────────────────────┤
+│ ArenaHeader │ SlotMeta[slotCount]  │ SlotData[slotCount]      │
+│  4,096 B    │ slotCount * 64 B     │ slotCount * 16,384 B     │
+└─────────────┴──────────────────────┴──────────────────────────┘
+              ▲                      ▲
+        metaOffset = 4096      dataOffset = alignUp(4096 + slotCount*64, 4096)
+```
+
+不过，很多时候读地图信息只是为了计算视觉用来寻路，即知道面前有什么方块能走、什么不能走即可。这里需要大量的计算，如果能在CPU缓存中进行是最好的。
+
+我服务器的CPU是R9 9950X，L3是64MB，将所有slot都加载进去是不可能的，何况x86并不允许explictly把数据搬到CPU缓存里。因此可以看到slot data最开始是u8的`semantic masks`，就是用来存方块的最基本的属性的。这样对寻路算法非常缓存友好。
+
+| Bit | 常量名 | 值 | 服务端计算规则（WorldDeltaCollector.java） |
+| --- | --- | --- | --- |
+| — | `NONE` | `0x00` | `state.isAir()` |
+| `bit 0` | `SOLID` | `1 << 0` (`0x01`) | `mat.isSolid() \|\| mat.blocksMotion()` |
+| `bit 1` | `LIQUID` | `1 << 1` (`0x02`) | `mat.isLiquid() \|\| !state.getFluidState().isEmpty()` |
+| `bit 2` | `CLIMBABLE` | `1 << 2` (`0x04`) | `state.is(BlockTags.CLIMBABLE)` |
+| `bit 3` | `HAZARDOUS` | `1 << 3` (`0x08`) | `mat == Material.LAVA \|\| mat == Material.FIRE \|\| mat == Material.CACTUS` |
+| `bit 4` | `INTERACTABLE` | `1 << 4` (`0x10`) | 方块 `descriptionId` 包含 `chest` / `door` / `furnace` / `crafting_table` / `lever` / `button` |
+
+初版ring的设计可见`litmus-mods：66def06（add immutable shared-memory section ring and protocol fields）`和`litmus-engine：ff0ef00（add shm chunk loader and world mirror）`。
+
+### 现版persistent slot pool
+
+从上面的memory layout里能看到，一个section的data需要16KB来存储，这其实挺大的。所以虽然ring buffer对write非常友好，但是engine每次都要拷贝16KB到自己的heap是非常贵的。另外，由于append-only的设计，那些频繁少量增量变化的section（比如在流水、活塞在运动、门在反复开关）会快速地占据slot，每次都要把整个16KB放进新的slot里，而大部分可能甚至完全不会被读到，这也很贵。
+
+另外，我当时在开始写DDA，我发现之前把masks提前到每个slot最前面的方法，对缓存优化的效果其实很小。因为DDA的光线往往要穿透好几个section，所以把物理上连续的section的masks存在一块才是最优的。
+
+为了解决这些问题，我完全重新设计了数据结构。最大的决定是取消了append-only，因为我发现write并不是最重的开销。这样一来，slot就可以持久化了，如果一个section一直没有被卸载，它的更新全部会放在这个slot里，in-place update。
+
+因此新版实际上维护了三个数据结构，一个slot pool记录所有active的slot，一个free slot list记录没被占用的slot，一个grace slot queue记录需要被free的slot。
+
+section还是按照其section coordinate分配slot，如果分配满了就会拒绝新的section。当server卸载chunk时，slot pool会将此区块的全部section释放掉（注意是先放进grace slot queue，它在若干个tick后才会进行释放）。需要注意的是这可能不是最优设计，若SHM分配太小（比如64MB），当大量bot彼此恰好相邻几个区块时，会有大量无用section占用slot，后续可能改为再维护一个LFU。
+
+其实在理论上，现版反而比旧版直观，但是需要维护的东西变多，实现上更复杂。
+
+另外每个slot加入了`FLAG_UNMAPPED`。这样一来，slot的state machine就是：
+
+| `gen` 值 | `FLAG_UNMAPPED` | 含义 |
+| --- | --- | --- |
+| `0` | `0` | 从未使用过的空闲槽位 |
+| 奇数（`gen & 1 == 1`） | `0` | 正在写入中（`publishSection` 过程中），读端视为不可用 |
+| 偶数 `> 0` | `0` | 存活（live），可被零拷贝读取，也可被 `patchBlock` 原地修补 |
+| 奇数（`gen & 1 == 1`） | `1` | 已卸载（retired），等待 `graceQueue` 到期后回到 `freeSlots` |
+
+此外，为了解决上文提到的对DDA等算法缓存不友好的问题，我将masks专门独立出来。
+
+上述设计的好处是显著的：
+
+1. 实现了真正的零拷贝，因为有persistent slot，engine不需要担心数据被覆盖。
+2. 专门的mask plane，实现所谓冷热分离，将最频繁查询的masks独立出来，可以直接放入L3 cache。
+3. 增量修改代价极低（简单的offset计算），解决了频繁少量增量变化section的性能问题。
+
+除此以外还有一些其它的优化，比如全空（所有block都是air）的section会直接标记出来，不占用slot。
+
+现版的memory layout是这样的：
+
+```
+0                                                                     totalBytes
+├─────────────┬──────────────────────┬─────────────┬────────────────┬──────────────┬─────────────────┐
+│ ArenaHeader │ SlotMeta[slot_count] │ MasksPlane  │ StateIdsPlane  │ SkyLightPlane│ BlockLightPlane │
+│  4,096 B    │ slot_count * 64 B    │ slot_cnt*4K │ slot_cnt*8K    │ slot_cnt*2K  │ slot_cnt*2K     │
+│ [0 .. 4096) │ [metaOff..masksOff)* │ (hot, DDA)  │ (cold, LE u16) │ (cold, 4bit) │ (cold, 4bit)    │
+└─────────────┴──────────────────────┴─────────────┴────────────────┴──────────────┴─────────────────┘
+``` 
+
+offset计算公式：
+
+```
+meta_offset        = 4096
+masks_offset       = align_up(meta_offset + slot_count * 64, 4096)
+state_ids_offset   = masks_offset + slot_count * 4096
+sky_light_offset   = state_ids_offset + slot_count * 8192
+block_light_offset = sky_light_offset + slot_count * 2048
+total_bytes        = block_light_offset + slot_count * 2048
+```
+
+| 区域 | 起始偏移 | 大小 |
+| --- | --- | --- |
+| `ArenaHeader` | `0` | `4 KiB` (`4,096 B`) |
+| `SlotMeta[16,384]` | `4,096` | `1 MiB` (`1,048,576 B`) |
+| `MasksPlane` | `1,052,672` | `64 MiB` (`67,108,864 B`) |
+| `StateIdsPlane` | `68,161,536` | `128 MiB` (`134,217,728 B`) |
+| `SkyLightPlane` | `202,379,264` | `32 MiB` (`33,554,432 B`) |
+| `BlockLightPlane` | `235,933,696` | `32 MiB` (`33,554,432 B`) |
+| 总计 | — | `257 MiB + 4 KiB` (`269,488,128 B`) |
+
+以及各个部分的详细layout：
+
+ArenaHeader：
+
+| 偏移 | 大小 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `+0` | 8 B | `magic` | `u64` | `0x315353554D54494C`（`"LITMUSS1"` LE） |
+| `+8` | 4 B | `version` | `u32` | `1` |
+| `+12` | 4 B | `slot_count` | `u32` | 槽位总数（2 的正整数次幂） |
+| `+16` | 4 B | `slot_stride` | `u32` | `16384`（单 slot 四平面之和） |
+| `+20` | 4 B | `meta_stride` | `u32` | `64` |
+| `+24` | 8 B | `meta_offset` | `u64` | `4096` |
+| `+32` | 8 B | `data_offset` | `u64` | 兼容字段，等于 `masks_offset` |
+| `+40` | 8 B | `write_seq` | `AtomicU64` | 单调递增写序号 |
+| `+48` | 8 B | `palette_hash` | `AtomicU64` | 方块调色板哈希 |
+| `+56` | 8 B | `masks_offset` | `u64` | `MasksPlane` 起始偏移 |
+| `+64` | 8 B | `state_ids_offset` | `u64` | `StateIdsPlane` 起始偏移 |
+| `+72` | 8 B | `sky_light_offset` | `u64` | `SkyLightPlane` 起始偏移 |
+| `+80` | 8 B | `block_light_offset` | `u64` | `BlockLightPlane` 起始偏移 |
+| `+88..4096` | 4,008 B | reserved | — | 预留，对齐到 4 KiB 页 |
+
+SlotMeta：
+
+| 偏移 | 大小 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `+0` | 8 B | `gen` | `AtomicU64` | `0`=空闲；奇数=写入中/已卸载；偶数 `> 0`=存活 |
+| `+8` | 4 B | `dim_id` | `u32` | 维度 ID（对应 `AUTH_OK.dimensions` 下标） |
+| `+12` | 4 B | `chunk_x` | `i32` | 区块 X |
+| `+16` | 4 B | `section_y` | `i32` | 区块段 Y（`blockY >> 4`） |
+| `+20` | 4 B | `chunk_z` | `i32` | 区块 Z |
+| `+24` | 4 B | `flags` | `AtomicU32` | `bit0=EMPTY`, `bit1=HAS_LIGHT`, `bit2=UNMAPPED` |
+| `+28` | 2 B | `non_empty_count` | `AtomicU16` | 非空气方块数（`0` 时 DDA O(1) 跳过） |
+| `+30..64` | 34 B | reserved | — | 补齐 64 B（cache line 对齐防伪共享） |
+
+四个plane：
+
+```java
+idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+```
+
+| 平面 | 单 slot 偏移 | 单 slot 大小 | 元素格式 |
+| --- | --- | --- | --- |
+| `MasksPlane`（热） | `masks_offset + slot * 4096` | `4,096 B` | `u8` 语义掩码（`SOLID=1<<0`, `LIQUID=1<<1`, `CLIMBABLE=1<<2`, `HAZARDOUS=1<<3`, `INTERACTABLE=1<<4`） |
+| `StateIdsPlane`（冷） | `state_ids_offset + slot * 8192` | `8,192 B` | 小端 `u16` 方块 `state_id`（偏移 `+ idx * 2`） |
+| `SkyLightPlane`（冷） | `sky_light_offset + slot * 2048` | `2,048 B` | 4-bit nibble（字节偏移 `+ (idx >> 1)`，偶下标低 4 位，奇下标高 4 位） |
+| `BlockLightPlane`（冷） | `block_light_offset + slot * 2048` | `2,048 B` | 同上，4-bit nibble |
